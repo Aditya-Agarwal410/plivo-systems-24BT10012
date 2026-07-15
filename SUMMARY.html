@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Flaky Network — Architecture &amp; Design</title>
+<style>
+  :root{
+    --ink:#12151a; --mid:#5a626e; --line:#e2e6ec; --bg:#fbfcfd;
+    --accent:#1f6feb; --good:#127a3d; --bad:#b4232a; --warn:#8a5a00; --code:#f4f6f9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;}
+  .wrap{max-width:940px;margin:0 auto;padding:56px 28px 96px}
+  h1{font-size:2.1rem;line-height:1.15;margin:0 0 6px;letter-spacing:-.02em}
+  .sub{color:var(--mid);font-size:1.05rem;margin:0 0 40px}
+  h2{font-size:1.3rem;margin:52px 0 14px;padding-bottom:8px;border-bottom:2px solid var(--line)}
+  h3{font-size:1.02rem;margin:28px 0 8px}
+  p{margin:0 0 14px}
+  code{background:var(--code);padding:1px 5px;border-radius:4px;
+    font:.88em/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
+  pre{background:var(--code);border:1px solid var(--line);border-radius:8px;
+    padding:16px;overflow-x:auto;font:.85rem/1.55 ui-monospace,SFMono-Regular,Menlo,monospace}
+  table{border-collapse:collapse;width:100%;margin:14px 0;font-size:.92rem}
+  th,td{border:1px solid var(--line);padding:8px 11px;text-align:left}
+  th{background:#f0f3f7;font-weight:600}
+  td.num{text-align:right;font-variant-numeric:tabular-nums}
+  .good{color:var(--good);font-weight:600}
+  .bad{color:var(--bad);font-weight:600}
+  .card{background:#fff;border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin:18px 0}
+  .keyidea{border-left:4px solid var(--accent);background:#f5f9ff}
+  .pitfall{border-left:4px solid var(--warn);background:#fffaf0}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media(max-width:760px){.grid{grid-template-columns:1fr}}
+  .lbl{font-size:.74rem;letter-spacing:.09em;text-transform:uppercase;color:var(--mid);margin-bottom:6px;font-weight:700}
+  figcaption{color:var(--mid);font-size:.85rem;margin-top:8px}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>The Flaky Network</h1>
+<p class="sub">XOR FEC over 3-frame groups, zero round trips — and the 2-D design the harness disproved.</p>
+
+<div class="card keyidea">
+  <div class="lbl">The whole design in one line</div>
+  <p style="margin:0"><strong>Recovery must cost bandwidth, never time.</strong>
+  <code>delay_ms</code> is the score and bandwidth is merely capped, so every mechanism
+  spends the capped resource to protect the scored one. That rules out
+  retransmission, rules out a jitter buffer — and, less obviously, rules out
+  <em>large</em> FEC blocks.</p>
+</div>
+
+<h2>1. What the harness actually measures</h2>
+
+<h3>Fact 1 — the player scores <em>first arrival</em>, not playback order</h3>
+<pre>if 0 &lt;= i &lt; n_frames and i not in first_arrival:
+    first_arrival[i] = (time.time(), sha256(data[4:]))
+...
+ok = arr is not None and arr[0] &lt;= deadline    # t0 + DELAY_MS + i*20ms</pre>
+<p>Pacing, ordering and duplicates are all irrelevant — only whether a correct
+payload for seq <em>i</em> arrived before <em>i</em>'s deadline. <strong>So a jitter buffer is pure
+downside:</strong> holding a frame can only make it later. The receiver forwards on
+arrival; a per-seq latch makes duplicates free.</p>
+
+<h3>Fact 2 — overhead is measured against payload bytes only</h3>
+<pre>raw = n * common.PAYLOAD_BYTES          # 160 * n — payload, no headers
+overhead = (stats["up_bytes"] + stats["down_bytes"]) / raw</pre>
+<div class="card pitfall">
+  <p style="margin:0">Our packet is 5 B header + 160 B payload = <strong>165 B</strong>, so media
+  alone costs <span class="mono">165/160 = 1.031×</span>. "Send everything twice" =
+  <span class="mono">2.06×</span> — <span class="bad">INVALID before a single parity byte</span>.
+  Measured, not theorised: two configs during development came in at
+  <strong>2.41×</strong> and <strong>2.06×</strong> and failed on bandwidth <em>despite</em>
+  0.00–0.07% miss rates.</p>
+</div>
+
+<h2>2. Why not retransmission</h2>
+<p>Rejected on arithmetic, never coded. A NACK crosses the relay, the resend
+crosses back — <strong>two hostile transits</strong>, and either leg can be dropped:</p>
+<table>
+  <tr><th>profile</th><th class="num">one-way delay</th><th class="num">NACK + resend</th><th class="num">required delay_ms</th></tr>
+  <tr><td>A</td><td class="num">10–40 ms</td><td class="num">up to 80 ms</td><td class="num">~90+</td></tr>
+  <tr><td>B</td><td class="num">20–80 ms</td><td class="num">up to 160 ms</td><td class="num">~180+</td></tr>
+</table>
+<p>ARQ spends the scored resource to save the capped one. The feedback lane is
+never transmitted on — every run reports <code>feedback 0B</code>.</p>
+
+<h2>3. The design that failed, and what it taught</h2>
+
+<p>The first implementation was 2-D FEC: 16 frames in a 4×4 grid, one XOR parity
+per row and per column, column-major fill so bursts spread across rows, iterative
+peeling to repair multi-loss blocks. Sophisticated, and <strong>wrong</strong>:</p>
+
+<table>
+  <tr><th>profile</th><th class="num">delay_ms</th><th class="num">miss %</th><th class="num">overhead</th><th>result</th></tr>
+  <tr><td>A</td><td class="num">60</td><td class="num">1.73%</td><td class="num">1.54×</td><td class="bad">INVALID</td></tr>
+  <tr><td>A</td><td class="num">80</td><td class="num">1.60%</td><td class="num">1.54×</td><td class="bad">INVALID</td></tr>
+  <tr><td>A</td><td class="num">100</td><td class="num">1.40%</td><td class="num">1.54×</td><td class="bad">INVALID</td></tr>
+</table>
+
+<div class="card keyidea">
+  <div class="lbl">The diagnostic that redirected everything</div>
+  <p>Raising delay 60 → 100 ms barely moved the miss rate (1.73% → 1.40%). If frames
+  were merely arriving <em>late</em>, more delay would fix them. It didn't — so the
+  failure was structural.</p>
+  <p style="margin:0">Instrumenting the receiver settled it:</p>
+  <pre style="margin:10px 0 0">media=1478  row=364  col=364  recovered=92  emitted=1500</pre>
+  <p style="margin:10px 0 0"><strong>Every frame reached the player</strong>
+  (<code>emitted=1500</code>) and peeling <em>was</em> working (<code>recovered=92</code>).
+  Nothing was lost and nothing was broken — the repairs simply completed
+  <strong>after their deadlines</strong>.</p>
+</div>
+
+<p><strong>Root cause:</strong> a 4×4 block's parity can only be sent once the block's 16th
+frame exists — <span class="mono">16 × 20 ms = 320 ms</span> after the block opens. Against
+a 60 ms deadline, parity is hopelessly late. The 2-D scheme optimised
+<em>parity strength</em> when the binding constraint was <strong>parity latency</strong>.</p>
+
+<p><em>(A miss-position histogram was tried first and misled: misses were spread
+evenly across block positions, which looked like it exonerated block latency. It
+doesn't — every frame in a block waits on the same late parity, so the whole block
+degrades uniformly.)</em></p>
+
+<h2>4. The design that works</h2>
+
+<p>One XOR parity per <strong>3 consecutive frames</strong>, emitted the moment the group
+closes — <strong>60 ms</strong> after it opens, not 320 ms.</p>
+
+<figure>
+<pre>frame:  F0    F1    F2   [P0]    F3    F4    F5   [P1]   ...
+         └─────┴─────┘     ▲       └─────┴─────┘     ▲
+          group 0          │        group 1          │
+                    P0 = F0^F1^F2            P1 = F3^F4^F5
+                    sent at t=+60ms          sent at t=+120ms
+
+any ONE loss in a group  →  reconstructed from the parity + two survivors
+                            (zero added latency, no round trip)</pre>
+<figcaption>Media is forwarded on arrival and never held. Parity follows its group's
+last frame, so parity never delays media.</figcaption>
+</figure>
+
+<table>
+  <tr><th>design</th><th class="num">A @60</th><th class="num">A @80</th><th class="num">overhead</th><th>result</th></tr>
+  <tr><td>2-D 4×4 (320 ms block)</td><td class="num">1.73%</td><td class="num">1.60%</td><td class="num">1.54×</td><td class="bad">INVALID</td></tr>
+  <tr><td>3×3 (180 ms block)</td><td class="num">1.80%</td><td class="num">1.20%</td><td class="num">1.72×</td><td class="bad">INVALID</td></tr>
+  <tr><td><strong>group of 3 (60 ms)</strong></td><td class="num"><strong>0.93%</strong></td><td class="num"><strong>0.13%</strong></td><td class="num"><strong>1.38×</strong></td><td class="good">VALID</td></tr>
+</table>
+
+<p>Strictly better on <em>both</em> axes: misses collapse 1.73% → 0.13%, and overhead
+drops 1.54× → 1.38×. The simpler scheme wins because it ships parity 5× sooner.</p>
+
+<h2>5. Results (measured, <code>run.py</code>, 1500 frames)</h2>
+
+<div class="grid">
+  <div class="card">
+    <div class="lbl">Profile A — loss 2%, delay 10–40 ms</div>
+    <table style="margin:0">
+      <tr><th class="num">delay</th><th class="num">miss</th><th>result</th></tr>
+      <tr><td class="num">60</td><td class="num">0.93%</td><td class="good">VALID</td></tr>
+      <tr><td class="num">70</td><td class="num">0.53%</td><td class="good">VALID</td></tr>
+      <tr><td class="num">80</td><td class="num">0.13%</td><td class="good">VALID</td></tr>
+      <tr><td class="num">90</td><td class="num">0.13%</td><td class="good">VALID</td></tr>
+    </table>
+  </div>
+  <div class="card">
+    <div class="lbl">Profile B — loss 5%, delay 20–80 ms</div>
+    <table style="margin:0">
+      <tr><th class="num">delay</th><th class="num">miss</th><th>result</th></tr>
+      <tr><td class="num">100</td><td class="num">1.53%</td><td class="bad">INVALID</td></tr>
+      <tr><td class="num">110</td><td class="num">1.07%</td><td class="bad">INVALID</td></tr>
+      <tr><td class="num">120</td><td class="num">0.67%</td><td class="good">VALID</td></tr>
+      <tr><td class="num">130</td><td class="num">0.67%</td><td class="good">VALID</td></tr>
+    </table>
+  </div>
+</div>
+
+<p><strong>Seed stability at the cap-adjacent case</strong> (A @ 60 ms): seeds 1–4 give 0.93%,
+0.60%, 0.73%, 0.47% — all VALID. Seed 1 was the unlucky draw; the margin is real.</p>
+
+<h2>6. Wire format &amp; system-level detail</h2>
+<pre>[0]      type : 0 = MEDIA, 1 = PARITY
+[1..4]   id   : big-endian uint32
+                MEDIA  → frame index i
+                PARITY → group index (i / 3)
+[5..164] body : 160 B (raw frame, or XOR of the group's three frames)
+                                                    total = 165 B</pre>
+
+<div class="grid">
+  <div class="card">
+    <div class="lbl">Buffer ownership</div>
+    <p style="margin:0">All state is fixed-size <code>static</code> arrays — no heap, no
+    allocator in the datapath. The receiver's ring is indexed
+    <code>blk &amp; (NBLK-1)</code>; a <code>touch()</code> guard clears a slot when a new block
+    first claims it, so a long run cannot inherit a dead block's
+    <code>have</code>/<code>sent</code> flags and emit a stale payload.</p>
+  </div>
+  <div class="card">
+    <div class="lbl">Network byte order</div>
+    <p style="margin:0">The 4-byte seq is big-endian on both harness legs
+    (<code>HEADER_FMT = "!I"</code>): <code>ntohl</code> on ingress, <code>htonl</code> on egress. The
+    160-byte body is opaque and never byte-swapped — XOR is byte-wise and
+    endianness-agnostic.</p>
+  </div>
+  <div class="card">
+    <div class="lbl">The receive loop never blocks</div>
+    <p style="margin:0"><code>select()</code> with a 2 ms timeout drives the loop. A blocking
+    <code>recvfrom</code> on a quiet socket would park the process straight through a
+    deadline.</p>
+  </div>
+  <div class="card">
+    <div class="lbl">Duplicates &amp; reordering</div>
+    <p style="margin:0">Free. <code>sent[]</code> is a per-seq latch, and the player counts only
+    first arrival. Reordering needs no handling because nothing is buffered — each
+    frame is forwarded the moment it lands, in whatever order it lands.</p>
+  </div>
+</div>
+
+<h3>A bug worth recording</h3>
+<p>The first build bound port 47003 in the receiver ("keep the feedback lane
+open"). 47003 is the <em>relay's</em> listening port; <code>run.py</code> starts the receiver
+first, so it stole the port and the relay died with <code>EADDRINUSE</code> before any run
+began. The lane is only ever a <code>sendto</code> target — you bind what you
+<em>receive</em> on, not what you send to.</p>
+
+<h2>7. Overhead budget</h2>
+<table>
+  <tr><th>component</th><th>arithmetic</th><th class="num">cost</th></tr>
+  <tr><td>media</td><td class="mono">165 / 160</td><td class="num">1.031×</td></tr>
+  <tr><td>parity</td><td class="mono">165 / (3 × 160)</td><td class="num">0.344×</td></tr>
+  <tr><td>feedback</td><td>never transmitted</td><td class="num">0.000×</td></tr>
+  <tr><th>total</th><th></th><th class="num">1.38× measured (cap 2.00×)</th></tr>
+</table>
+
+<h2>8. Choosing delay_ms — and what breaks it</h2>
+<p><code>delay_ms</code> must clear the relay's worst-case one-way transit <strong>plus</strong> the
+wait for the repairing parity. A's <code>delay_max</code> is 40 ms → valid from 60. B's is
+80 ms → needs 120.</p>
+<p><strong>Grade at 120.</strong> Grading uses unseen profiles: 60 scores better but scores
+<em>nothing</em> if the grading network has B-like jitter, and an invalid run is worth
+zero.</p>
+<ul>
+  <li><strong>Any profile whose one-way delay exceeds 120 ms</strong> — unrecoverable by
+  design; no scheme beats transit time.</li>
+  <li><strong>Two losses inside one 3-frame group</strong> — a single XOR line recovers exactly
+  one erasure. Rare at 2–5% loss, common above ~8%.</li>
+  <li><strong>Headroom exists:</strong> 1.38× of a 2.00× budget. A second, offset parity group
+  (staggered so each frame sits on two lines) would fix double-losses — the 2-D
+  idea done right, at short latency. Untested; the current scheme is valid on both
+  profiles as it stands.</li>
+</ul>
+
+</div>
+</body>
+</html>
